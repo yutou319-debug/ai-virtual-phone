@@ -7,7 +7,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID }
 
 // 云函数动态核心协议版本。wrapper 只加载版本一致的桶内核心，避免站点更新后
 // 继续执行旧桶里不认识微信快捷动作续跑的代码。
-export const WEIXIN_CORE_PROTOCOL_VERSION = 8;
+export const WEIXIN_CORE_PROTOCOL_VERSION = 9;
 export const DEFAULT_BUCKET = "ai-phone-backup";
 export const DEFAULT_INTERVAL_SECONDS = 5;
 const INDEX_PATH = "weixin-cloud/index.json";
@@ -34,6 +34,9 @@ const AUTO_REPLY_LOCK_TTL_MS = 3 * 60 * 1000;
 // 全量扫描一次要 list + 最多 200 个对象逐个 GET，是空闲期 Storage 流量大头，
 // 30 分钟一次足够兜底（标志丢失的最坏后果是回复晚一个扫描周期）。
 const PENDING_RECONCILE_INTERVAL_MS = 30 * 60 * 1000;
+const REPLY_MAX_ATTEMPTS = 5;
+const REPLY_MAX_AGE_MS = 10 * 60 * 60 * 1000;
+const REPLY_RETRY_MINUTES = [2, 5, 15, 30, 60];
 
 // 运行包体积可达 MB 级（含提示词模板、贴纸与参考图 base64），不能每轮全量
 // 下载。索引条目的 updatedAt 随小手机每次同步更新，作为缓存失效依据；TTL 兜底。
@@ -81,7 +84,10 @@ export async function pollOnce(env, targetBotId, options = {}) {
     const pendingFlag = await loadPendingFlag(env, item.botId);
     const needsRuntime = messages.length > 0 || pendingFlag?.pending === true
       || reconcileScanDue(pendingFlag) || options?.debug === true;
-    if (messages.length > 0) runtime = await loadRuntimePackage(env, item);
+    // Intake only needs IDs; do not fetch the full runtime for duplicate or unsupported messages.
+    if (messages.length && !runtime.character && item.characterId && item.sessionId) {
+      runtime = { ...runtime, character: { id: item.characterId }, session: { id: item.sessionId } };
+    }
     const ilinkErrorCode = typeof data.error_code === "number" && data.error_code !== 0 ? data.error_code : undefined;
     if (ilinkErrorCode !== undefined) {
       console.warn(`[weixin-assistant] getupdates error_code=${ilinkErrorCode} bot=${item.botId} 响应字段=${Object.keys(data).join(",")}`);
@@ -101,6 +107,8 @@ export async function pollOnce(env, targetBotId, options = {}) {
     let storedMessages = 0;
     let lastStoredExternalId = "";
     for (const message of messages) {
+      // Older indexes may lack IDs. The existing fallback still supports those snapshots.
+      if (!runtime.character || !runtime.session) runtime = await loadRuntimePackage(env, item);
       const storedId = await storeIncomingMessage(env, runtime, message, receivedAt);
       if (storedId) {
         storedMessages += 1;
@@ -118,7 +126,7 @@ export async function pollOnce(env, targetBotId, options = {}) {
     const autoReply = await (needsRuntime
       ? autoReplyPendingMessages(env, runtime, {
         force: options?.debug === true,
-        loadRuntime: messages.length > 0 ? undefined : () => loadRuntimePackage(env, item),
+        loadRuntime: () => loadRuntimePackage(env, item),
       })
       : Promise.resolve({ status: "idle", pending: 0, sent: 0 })).catch(async (err) => {
       const message = errorMessage(err);
@@ -303,6 +311,33 @@ export function weixinBatchWaitRemaining(messages, markedAt, nowMs = Date.now(),
   return latestMs ? Math.max(0, latestMs + waitMs - nowMs) : 0;
 }
 
+function replyRetryInfo(message, now) {
+  const receivedAt = Date.parse(messageTime(message));
+  const expiresAt = receivedAt + REPLY_MAX_AGE_MS;
+  const attempts = Number.isSafeInteger(message.autoReplyAttempts) && message.autoReplyAttempts >= 0
+    ? message.autoReplyAttempts : 0;
+  const retryAt = Date.parse(message.autoReplyNextAt || "");
+  if (!Number.isFinite(expiresAt) || now >= expiresAt || attempts >= REPLY_MAX_ATTEMPTS) return null;
+  return { attempts, expiresAt, retryAt: Number.isFinite(retryAt) ? retryAt : now };
+}
+
+async function updateRetryFlag(env, botId, snapshot, nextAt) {
+  const current = await loadPendingFlag(env, botId);
+  if (current?.updatedAt !== snapshot?.updatedAt
+      || current?.lastInboundExternalId !== snapshot?.lastInboundExternalId) return;
+  const lastScanAt = new Date().toISOString();
+  if (!Number.isFinite(nextAt)) {
+    await savePendingFlag(env, botId, { pending: false, lastScanAt });
+    return;
+  }
+  await savePendingFlag(env, botId, {
+    pending: true, lastScanAt,
+    lastInboundExternalId: snapshot?.lastInboundExternalId,
+    pendingMarkedAt: snapshot?.pendingMarkedAt,
+    nextReplyAt: new Date(nextAt).toISOString(),
+  });
+}
+
 async function autoReplyPendingMessages(env, runtime, options = {}) {
   if (String(env.WEIXIN_AUTO_REPLY || "").trim().toLowerCase() === "false") {
     return { status: "disabled", pending: 0, sent: 0 };
@@ -315,6 +350,9 @@ async function autoReplyPendingMessages(env, runtime, options = {}) {
   if (options.force !== true && flag && flag.pending !== true && !reconcileScanDue(flag)) {
     return { status: "idle", pending: 0, sent: 0 };
   }
+  if (flag?.pending === true && Date.parse(flag.nextReplyAt || "") > Date.now()) {
+    return { status: "retry_wait", pending: 0, sent: 0 };
+  }
   const flagWaitMs = flag?.pending === true ? weixinBatchWaitRemaining([], flag.pendingMarkedAt) : 0;
   if (flagWaitMs > 0) return { status: "collecting", pending: 0, sent: 0, waitMs: flagWaitMs };
 
@@ -322,23 +360,47 @@ async function autoReplyPendingMessages(env, runtime, options = {}) {
   if (!lock) return { status: "locked", pending: 0, sent: 0 };
   try {
   const cloudMessages = await loadCloudMessagesForBot(env, runtime.bot.id, 200);
-  const pending = cloudMessages
+  const now = Date.now();
+  const eligible = cloudMessages
     .filter(item => item.message.direction === "inbound" && item.message.needsReply === true && !item.message.repliedAt)
+    .flatMap(item => {
+      const retry = replyRetryInfo(item.message, now);
+      return retry ? [{ ...item, retry }] : [];
+    });
+  const deferred = eligible.filter(item => item.retry.retryAt > now);
+  const pending = eligible.filter(item => item.retry.retryAt <= now)
     .sort((a, b) => messageTime(a.message).localeCompare(messageTime(b.message)));
+  const deferredAt = Math.min(...deferred.map(item => Math.min(item.retry.retryAt, item.retry.expiresAt)));
 
   if (pending.length === 0) {
-    await savePendingFlag(env, runtime.bot.id, { pending: false, lastScanAt: new Date().toISOString() });
-    return { status: "skipped", pending: 0, sent: 0 };
+    await updateRetryFlag(env, runtime.bot.id, flag, deferredAt);
+    return { status: deferred.length ? "retry_wait" : "skipped", pending: 0, sent: 0 };
   }
 
   const batchWaitMs = weixinBatchWaitRemaining(pending.map(item => item.message), flag?.pendingMarkedAt);
   if (batchWaitMs > 0) return { status: "collecting", pending: pending.length, sent: 0, waitMs: batchWaitMs };
 
+  // Persist the attempt before loading context/generating, so a crashed worker cannot retry forever.
+  let nextRetryAt = deferredAt;
+  for (const item of pending) {
+    const attempts = item.retry.attempts + 1;
+    const retryAt = Math.min(now + REPLY_RETRY_MINUTES[attempts - 1] * 60_000, item.retry.expiresAt);
+    item.message = { ...item.message, autoReplyAttempts: attempts, autoReplyNextAt: new Date(retryAt).toISOString() };
+    await putObject(env, item.path, JSON.stringify(item.message, null, 2), "application/json");
+    if (attempts < REPLY_MAX_ATTEMPTS && retryAt < item.retry.expiresAt) {
+      nextRetryAt = Math.min(nextRetryAt, retryAt);
+    }
+  }
+  await updateRetryFlag(env, runtime.bot.id, flag, nextRetryAt);
+  const batchExpiresAt = Math.min(...pending.map(item => item.retry.expiresAt));
+  if (Date.now() >= batchExpiresAt) return { status: "expired", pending: 0, sent: 0 };
   if (options.loadRuntime) runtime = await options.loadRuntime();
   const latest = pending[pending.length - 1].message;
   const stopTyping = await startIlinkTyping(runtime.bot?.botToken, latest.raw);
   try {
+    if (Date.now() >= batchExpiresAt) return { status: "expired", pending: 0, sent: 0 };
     const generation = await generateReply(env, runtime, cloudMessages, pending.map(item => item.message));
+    if (Date.now() >= batchExpiresAt) return { status: "expired", pending: 0, sent: 0 };
     const safeReply = filterUnavailableStickerMarkers(generation.text,
       runtime?.promptContext?.customStickerMap || runtime?.customStickerMap || {});
     const shortcutRequest = extractWeixinShortcutRequest(safeReply, generation.shortcutActions);
@@ -388,6 +450,7 @@ async function autoReplyPendingMessages(env, runtime, options = {}) {
     const sendResults = [];
     const sendErrors = [];
     for (let i = 0; i < replyItems.length; i += 1) {
+      if (sendResults.length === 0 && Date.now() >= batchExpiresAt) break;
       if (i > 0) await sleep(600);
       try {
         const item = replyItems[i];
@@ -416,7 +479,7 @@ async function autoReplyPendingMessages(env, runtime, options = {}) {
       }));
       if (!delivered.ok) sendErrors.push(`快捷动作通知失败: ${delivered.error || "unknown"}`);
     }
-    await clearPendingFlagIfCovered(env, runtime.bot.id, pending);
+    if (deferred.length === 0) await clearPendingFlagIfCovered(env, runtime.bot.id, pending);
 
     return {
       status: sendErrors.length ? "partial_sent" : "sent",
@@ -2079,6 +2142,8 @@ async function loadPollingRuntime(env, item) {
   } catch (err) {
     // Do not amplify quota/network failures by fetching the multi-MB package.
     if (!errorMessage(err).includes("object_not_found:")) throw err;
+    // Modern snapshots must publish the small poll object first. Do not repeatedly fetch the full package.
+    if (item.pollPath) throw new Error("missing_weixin_poll_config: 请在 Float 重新同步微信助手配置");
   }
   const runtime = await loadRuntimePackage(env, item);
   const small = { bot: { id: runtime.bot.id, botToken: runtime.bot.botToken } };
@@ -2145,7 +2210,18 @@ async function saveBotState(env, botId, state) {
 async function getObjectJson(env, path) {
   const res = await fetch(storageObjectUrl(env, path), { headers: supabaseHeaders(env), cache: "no-store" });
   if (res.status === 404) throw new Error(`object_not_found:${path}`);
-  if (!res.ok) throw new Error(`Supabase GET ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  if (!res.ok) {
+    const body = await res.text();
+    // Storage may wrap a missing object as HTTP 400 with NoSuchKey.
+    if (res.status === 400) {
+      let detail;
+      try { detail = JSON.parse(body); } catch {}
+      if (detail?.code === "NoSuchKey" && String(detail.statusCode) === "404") {
+        throw new Error(`object_not_found:${path}`);
+      }
+    }
+    throw new Error(`Supabase GET ${res.status}: ${body.slice(0, 300)}`);
+  }
   return res.json();
 }
 
