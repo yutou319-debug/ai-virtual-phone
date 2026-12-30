@@ -7,6 +7,7 @@ import { isCallActiveForSession } from "./call-session-store";
 import { maybeAppendShortcutCapability, offlineWeixinBotIdFor } from "./offline-shortcut-capability";
 import { loadCharacters } from "./character-storage";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
+import { studioContextPrompt } from "./speech-studio";
 import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import type { LlmRequestPayload } from "./chat-plugin-types";
@@ -32,6 +33,7 @@ import {
     resolveBinding,
     loadBindingConfig,
     loadApiConfigs,
+    loadVoiceConfigs,
     loadPresets,
     loadWorldBooks,
     loadRegexes,
@@ -1977,6 +1979,16 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
     });
+    // Add a short hint to the existing chat request only; no new AI call.
+    // Respect the current voice binding and never modify the saved role/preset.
+    if (resolvedAppId === "chat" && !isOfflineMode && !promptProfile?.output && !session.isGroup) {
+        const voice = activeSlot.voiceConfigId ? loadVoiceConfigs().find(v=>v.id===activeSlot.voiceConfigId) : undefined;
+        if (voice?.provider === "Minimax" && voice.speechStudioEnabled && voice.speechStudioAuto) {
+            const isCall = (effectiveAppTags ?? []).some(tag=>tag==="voice"||tag==="video");
+            const hint = studioContextPrompt(voice.speechStudioAutoCues,isCall);
+            if(hint) llmMessages.push({role:"system",content:hint});
+        }
+    }
     if (visualNotes) llmMessages.unshift({ role: "system", content: visualNotes });
     if (session.visionImageHighDetail) {
         for (const message of llmMessages) {

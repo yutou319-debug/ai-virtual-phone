@@ -178,6 +178,8 @@ export type VoiceApiConfig = {
     /** Opt-in device-local Float Studio material mixing (MiniMax only). */
     speechStudioEnabled?: boolean;
     speechStudioGain?: number;
+    speechStudioAuto?: boolean;
+    speechStudioAutoCues?: string[];
     customVoices?: { id: string; name: string; createdAt?: number }[];
     enableSTT: boolean;
     enableTTS: boolean;

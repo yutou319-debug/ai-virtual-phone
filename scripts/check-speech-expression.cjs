@@ -46,7 +46,8 @@ const load = source => import('data:text/javascript;base64,' + Buffer.from(strip
     const bytes = new Uint8Array(await wav.arrayBuffer());
     assert.equal(Buffer.from(bytes.subarray(0, 4)).toString(), 'RIFF');
     assert.equal(bytes.length, 44 + voice.length * 2);
-    const { synthesizeSpeech } = await load(expression + '\n' + ambience + '\n' + isolated);
+    const studio = fs.readFileSync('lib/speech-studio.ts', 'utf8');
+    const { synthesizeSpeech } = await load(expression + '\n' + ambience + '\n' + studio + '\n' + isolated);
     let requests = 0, fail = false;
     global.fetch = async () => {
         requests++;

@@ -49,6 +49,89 @@ export function planStudioSpeech(text: string, clips: StudioClip[], choose: () =
     const len = Math.max(1, countText(out.replace(/【[^】]+】/g,"")));
     return { text: out.trim(), events: pending.map(e => ({ cue:e.cue, clip:e.clip, pos: Math.min(1,e.at/len) })) };
 }
+// Context mode: infer only from the spoken line, with no new network requests.
+// Keep explicitly marked lines authoritative, and don't guess in quotations,
+// hypothetical speech, or instructions to somebody else.
+export const DEFAULT_AUTO_STUDIO_CUES: readonly StudioCue[] = ["轻笑","笑声","吸气","呼气","叹气"];
+export function autoStudioCueSet(selected?: readonly string[]): Set<StudioCue> {
+    return new Set(STUDIO_CUES.filter(c => (selected ?? DEFAULT_AUTO_STUDIO_CUES).includes(c)));
+}
+const autoMarker = /〔自动音效[：:]([^〔〕\n]{1,20})〕/g;
+export function stripAutoStudioMarkers(text: string): string {
+    return text.replace(autoMarker,"");
+}
+// Uses the current chat model's existing conversation context and response.
+// It never starts a second request, and sends only effect names, not audio.
+export function studioContextPrompt(selected: readonly string[] | undefined, isCall: boolean): string {
+    const names=[...autoStudioCueSet(selected)];
+    if (!names.length) return "";
+    const target=isCall?"本轮实际要说出口的台词":"仅在你本来就要发语音条时的语音正文（不要在普通文字消息中使用，也不要因此改为发送语音）";
+    return `【语音工作室】根据当前对话情境自然选择音效。在${target}中，若确有合适的声音动作，可在相应位置插入〔自动音效:名称〕，名称仅限：${names.join("、")}。最多两个不同音效，不要重复笑声或连续喘气。大多数普通台词不需要任何音效，严肃或需要安静的内容不乱加；不要将他人动作、引用、假设或过去发生的声音当成自己当前动作。这些标记只是合成控制符（不是动作描写），保持原有回复格式和角色，不解释标记，不用标记代替句子。`;
+}
+export function applyAutoStudioMarkers(text: string, selected: ReadonlySet<StudioCue>): string {
+    const hasManual=[...text.matchAll(cues)].some(m=>cueFor(m.slice(1).find(v=>v!=null)||""));
+    const used=new Set<StudioCue>();
+    let last=-100;
+    return text.replace(autoMarker,(whole,name:string,offset:number)=>{
+        const cue=cueFor(name);
+        if(hasManual||!cue||cue==="停底声"||!selected.has(cue)||used.size>=2||used.has(cue)||offset-last<5) return "";
+        if ((cue==="轻笑"||cue==="笑声")&&(used.has("轻笑")||used.has("笑声"))) return "";
+        used.add(cue);last=offset+whole.length;return "〔"+cue+"〕";
+    });
+}
+type AutoRule = { cue: StudioCue; pattern: RegExp; replace?: boolean };
+const autoRules: AutoRule[] = [
+    {cue:"笑声",pattern:/[（(](?:忍不住|突然|不由得)?(?:大笑|笑出声|笑了起来)[）)]/g,replace:true},
+    {cue:"轻笑",pattern:/[（(](?:轻轻|低低|温柔地|忍不住)?(?:笑了笑|笑了一声|笑出一声|笑着|轻笑|低笑)[）)]/g,replace:true},
+    {cue:"叹气",pattern:/[（(](?:轻轻|无奈地|深深|长长地)?(?:叹了口气|叹了气|叹息|叹气)[）)]/g,replace:true},
+    {cue:"吸气",pattern:/[（(](?:轻轻|深深|缓缓)?(?:吸了口气|吸一口气|深呼吸|吸气)[）)]/g,replace:true},
+    {cue:"呼气",pattern:/[（(](?:轻轻|缓缓|长长地)?(?:呼了口气|吐了口气|松了口气|呼气)[）)]/g,replace:true},
+    {cue:"喘息",pattern:/[（(](?:微微|轻轻|有些)?(?:喘着气|喘了口气|气喘吁吁)[）)]/g,replace:true},
+    {cue:"耳语",pattern:/[（(](?:压低声音|凑近耳边|小声说|轻声耳语)[）)]/g,replace:true},
+    {cue:"亲吻",pattern:/[（(](?:轻轻)?(?:亲了一下|亲了亲|亲一口|吻了一下)[）)]/g,replace:true},
+    {cue:"响动",pattern:/[（(](?:传来一声响动|门响了一声|敲门声响起)[）)]/g,replace:true},
+    {cue:"水声",pattern:/[（(](?:传来水声|水声响起|水流声响起)[）)]/g,replace:true},
+    {cue:"底声",pattern:/[（(](?:背景音响起|环境音响起)[）)]/g,replace:true},
+    {cue:"笑声",pattern:/(?:^|(?<=[。！？!？\n]))\s*(?:哈哈哈+|笑死我了)(?=[，、。！？!？…\s]|$)/g},
+    {cue:"轻笑",pattern:/(?:^|(?<=[。！？!？\n]))\s*(?:哈哈|嘿嘿+)(?=[，、。！？!？…\s]|$)/g,replace:true},
+    {cue:"轻笑",pattern:/(?:真|也太|真的太|实在太)好笑了|(?:把我|被你)逗笑了|你可真逗/g},
+    {cue:"叹气",pattern:/(?:真是|实在是)?(?:拿你没办法|真让人无奈)(?=[，。！？…\s]|$)/g},
+    {cue:"叹气",pattern:/(?:^|(?<=[。！？!？\n]))\s*(?:唉|唉呀)(?=[，、。！？!？…\s]|$)/g,replace:true},
+    {cue:"呼气",pattern:/(?:^|(?<=[。！？!？\n]))\s*呼(?=[，、。！？!？…\s]|$)/g,replace:true},
+    {cue:"呼气",pattern:/(?:我也?终于|总算|终于)(?:忙完|结束|弄好|搞定|完成|考完|赶上|过去)了?[^。！？\n]{0,8}(?:松了口气|松口气|可以歇会儿了)/g},
+];
+export function inferStudioCues(text: string, selected: ReadonlySet<StudioCue>): string {
+    if (text.length > 4000 || [...text.matchAll(cues)].some(m => cueFor(m.slice(1).find(v=>v!=null)||""))) return text;
+    // Quotes and reported/imagined actions are intentionally left alone.
+    const unsafe = /(?:[“”「」『』《》"]|不要|别(?:笑|叹气|吸气|呼气|喘气|亲吻)|没有|没在|不(?:笑|叹气|喘气)|如果|假如|比如|例如|曾经|刚才|明天|等会|他说|她说|你说|让你|要你|学会|怎么|什么意思)/;
+    const hits: {start:number; end:number; cue:StudioCue; replace:boolean}[] = [];
+    for (const rule of autoRules) {
+        if (!selected.has(rule.cue)) continue;
+        for (const m of text.matchAll(rule.pattern)) {
+            const start=m.index!, end=start+m[0].length;
+            // Assess the local clause, including text just before the cue.
+            const prev=Math.max(text.lastIndexOf("。",start-1),text.lastIndexOf("！",start-1),text.lastIndexOf("？",start-1),text.lastIndexOf("\n",start-1));
+            const suffix=text.slice(end).search(/[。！？\n]/);
+            const clause=text.slice(prev+1,suffix<0?text.length:end+suffix);
+            if (unsafe.test(clause) || /[“”「」『』"]/.test(text)) continue;
+            hits.push({start,end,cue:rule.cue,replace:rule.replace===true});
+        }
+    }
+    hits.sort((a,b)=>a.start-b.start||b.end-a.end);
+    const used=new Set<StudioCue>();
+    let out="", cursor=0, last=-100;
+    for (const hit of hits) {
+        if (used.size>=2 || used.has(hit.cue) || hit.start<cursor || hit.start-last<5) continue;
+        // Avoid piling up laughter variants in one turn.
+        if ((hit.cue==="轻笑"||hit.cue==="笑声") && (used.has("轻笑")||used.has("笑声"))) continue;
+        out += text.slice(cursor,hit.start);
+        if (!hit.replace) out += text.slice(hit.start,hit.end);
+        out += "〔"+hit.cue+"〕";
+        cursor=hit.end; last=hit.start; used.add(hit.cue);
+    }
+    return out+text.slice(cursor);
+}
+
 let dbPromise: Promise<IDBDatabase> | undefined;
 function database(): Promise<IDBDatabase> {
     if (!dbPromise) dbPromise = new Promise<IDBDatabase>((resolve,reject) => {
@@ -112,10 +195,20 @@ export async function deleteStudioClip(id: string): Promise<void> {
         tx.onerror = tx.onabort = () => reject(tx.error);
     });
 }
-export async function prepareStudioSpeech(text: string): Promise<StudioPlan> {
-    if (![...text.matchAll(cues)].some(m => cueFor(m.slice(1).find(v => v != null) || ""))) return {text,events:[]};
+export async function prepareStudioSpeech(text: string, auto?: { enabled: boolean; selected?: readonly string[]; nativeAvailable?: boolean }): Promise<StudioPlan> {
+    if (!auto?.enabled) text=stripAutoStudioMarkers(text);
+    const marked = [...text.matchAll(cues)].some(m => cueFor(m.slice(1).find(v => v != null) || ""));
+    if (!marked && !auto?.enabled) return {text,events:[]};
     let clips: StudioClip[] = [];
     try { clips = await listStudioClips(); } catch { /* Native cues still work if storage is unavailable. */ }
+    if (auto?.enabled) {
+        const selected=autoStudioCueSet(auto.selected);
+        for (const cue of selected) {
+            if (!clips.some(c=>c.cue===cue) && !(auto.nativeAvailable && native[cue])) selected.delete(cue);
+        }
+        text=applyAutoStudioMarkers(text,selected);
+        text=inferStudioCues(text,selected);
+    }
     return planStudioSpeech(text,clips);
 }
 export interface RenderEvent { cue: EventCue; pos: number; samples?: Float32Array; }

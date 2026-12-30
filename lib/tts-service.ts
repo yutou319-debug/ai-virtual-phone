@@ -4,7 +4,7 @@ import type { VoiceApiConfig, ContentAppId } from "./settings-types";
 import { loadVoiceConfigs, loadBindingConfig, resolveBinding } from "./settings-storage";
 import { prepareSpeechText } from "./speech-expression";
 import { addSpeechAmbience, detectSpeechAmbience } from "./speech-ambience";
-import { prepareStudioSpeech, mixStudioSpeech } from "./speech-studio";
+import { prepareStudioSpeech, mixStudioSpeech, stripAutoStudioMarkers } from "./speech-studio";
 
 export type VoiceApiConfigResolved = VoiceApiConfig;
 
@@ -44,9 +44,11 @@ export async function synthesizeSpeech(
     const provider = voiceConfig.provider;
     const model = voiceConfig.model || (provider === "Minimax" ? "speech-01-turbo" : "tts-1");
     if (!["Minimax", "OpenAI"].includes(provider)) return null;
+    const smartStudio = provider === "Minimax" && voiceConfig.speechStudioEnabled === true && voiceConfig.speechStudioAuto === true;
     const studio = provider === "Minimax" && voiceConfig.speechStudioEnabled === true
-        ? await prepareStudioSpeech(text) : null;
-    const speechText = prepareSpeechText(studio?.text ?? text, provider, model, voiceConfig.autoSpeechExpressions === true);
+        ? await prepareStudioSpeech(text, { enabled: smartStudio, selected: voiceConfig.speechStudioAutoCues, nativeAvailable: /^speech-2\.8-(hd|turbo)$/.test(model) }) : null;
+    // Smart mode owns the auto-expression policy; manual tags remain effective.
+    const speechText = prepareSpeechText(studio?.text ?? stripAutoStudioMarkers(text), provider, model, !smartStudio && voiceConfig.autoSpeechExpressions === true);
     if (!speechText) return studio ? mixStudioSpeech(null, studio.events, voiceConfig.speechStudioGain) : null;
     const ambience = voiceConfig.autoSpeechAmbience === true ? detectSpeechAmbience(text) : null;
     const finishSpeech = async (dry: Blob): Promise<Blob> => {
