@@ -9,6 +9,7 @@ import { synthesizeSpeech } from "@/lib/tts-service";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { Toggle, Input } from "@/components/ui/form";
 import { Alert } from "@/components/ui/feedback";
+import { SpeechStudioPanel } from "./speech-studio-panel";
 
 const SUPPORTED_VOICE_PROVIDERS = new Set(["Minimax", "OpenAI"]);
 const MINIMAX_BASE_URL_OPTIONS = [
@@ -940,6 +941,7 @@ export function VoiceSettings() {
                                             <Toggle checked={config.autoSpeechAmbience === true} onChange={(v) => updateConfig(config.id, { autoSpeechAmbience: v })} />
                                         </div>
                                         <p className="menu-desc px-1">台词明确提到正在下雨或听雨声时，加入轻柔的本地雨声，仅随语音播放。</p>
+                                        {config.provider === "Minimax" && <SpeechStudioPanel key={config.id} config={config} onChange={updates=>updateConfig(config.id,updates)} />}
                                         <div className="ui-toggle-row">
                                             <span className="menu-label font-medium">启用语音合成 (TTS)</span>
                                             <Toggle checked={config.enableTTS} onChange={(v) => updateConfig(config.id, { enableTTS: v })} />

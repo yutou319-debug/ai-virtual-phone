@@ -4,6 +4,7 @@ import type { VoiceApiConfig, ContentAppId } from "./settings-types";
 import { loadVoiceConfigs, loadBindingConfig, resolveBinding } from "./settings-storage";
 import { prepareSpeechText } from "./speech-expression";
 import { addSpeechAmbience, detectSpeechAmbience } from "./speech-ambience";
+import { prepareStudioSpeech, mixStudioSpeech } from "./speech-studio";
 
 export type VoiceApiConfigResolved = VoiceApiConfig;
 
@@ -42,19 +43,26 @@ export async function synthesizeSpeech(
 ): Promise<Blob | null> {
     const provider = voiceConfig.provider;
     const model = voiceConfig.model || (provider === "Minimax" ? "speech-01-turbo" : "tts-1");
-    const speechText = prepareSpeechText(text, provider, model, voiceConfig.autoSpeechExpressions === true);
-    if (!speechText || !["Minimax", "OpenAI"].includes(provider)) return null;
+    if (!["Minimax", "OpenAI"].includes(provider)) return null;
+    const studio = provider === "Minimax" && voiceConfig.speechStudioEnabled === true
+        ? await prepareStudioSpeech(text) : null;
+    const speechText = prepareSpeechText(studio?.text ?? text, provider, model, voiceConfig.autoSpeechExpressions === true);
+    if (!speechText) return studio ? mixStudioSpeech(null, studio.events, voiceConfig.speechStudioGain) : null;
     const ambience = voiceConfig.autoSpeechAmbience === true ? detectSpeechAmbience(text) : null;
+    const finishSpeech = async (dry: Blob): Promise<Blob> => {
+        const mixed = studio ? await mixStudioSpeech(dry, studio.events, voiceConfig.speechStudioGain) : dry;
+        return addSpeechAmbience(mixed ?? dry, ambience);
+    };
     // Include all parameters and credentials to avoid reuse across different voices/accounts.
     const key = JSON.stringify([provider, model, voiceConfig.baseUrl, voiceConfig.apiKey,
         voiceConfig.defaultVoice, voiceConfig.speechSpeed, voiceConfig.speechPitch,
         voiceConfig.languageBoost, options?.emotion, speechText]);
     const cached = speechAudio.get(key);
-    if (cached) return addSpeechAmbience(cached, ambience);
+    if (cached) return finishSpeech(cached);
     const existing = speechRequests.get(key);
     if (existing) {
         const speech = await existing;
-        return speech ? addSpeechAmbience(speech, ambience) : null;
+        return speech ? finishSpeech(speech) : null;
     }
     const task = (async () => {
         const blob = provider === "Minimax"
@@ -74,7 +82,7 @@ export async function synthesizeSpeech(
     speechRequests.set(key, task);
     try {
         const speech = await task;
-        return speech ? await addSpeechAmbience(speech, ambience) : null;
+        return speech ? await finishSpeech(speech) : null;
     }
     finally { speechRequests.delete(key); }
 }

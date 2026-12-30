@@ -175,6 +175,9 @@ export type VoiceApiConfig = {
     autoSpeechExpressions?: boolean;
     /** Locally mix quiet rain when the current spoken text explicitly describes it. */
     autoSpeechAmbience?: boolean;
+    /** Opt-in device-local Float Studio material mixing (MiniMax only). */
+    speechStudioEnabled?: boolean;
+    speechStudioGain?: number;
     customVoices?: { id: string; name: string; createdAt?: number }[];
     enableSTT: boolean;
     enableTTS: boolean;
